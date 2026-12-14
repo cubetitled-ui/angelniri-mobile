@@ -26,7 +26,9 @@ use smithay::output::Output;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::utils::{Logical, Rectangle};
 
-use crate::niri::{CastTarget, Niri};
+#[cfg(feature = "xdp-gnome-screencast")]
+use crate::niri::CastTarget;
+use crate::niri::Niri;
 use crate::utils::get_monotonic_time;
 
 impl Niri {
@@ -85,7 +87,9 @@ impl Niri {
         let Some(fps) = self.background_fps else {
             return false;
         };
-        if self.background_keep.as_deref() == Some(output.name().as_str()) || self.is_cast(output) {
+        if self.background_keep.as_deref() == Some(output.name().as_str())
+            || self.screencast_shows(output)
+        {
             return false;
         }
         let now = get_monotonic_time();
@@ -114,7 +118,8 @@ impl Niri {
     }
 
     /// Whether a screencast shows this output, or a window on it.
-    fn is_cast(&self, output: &Output) -> bool {
+    #[cfg(feature = "xdp-gnome-screencast")]
+    fn screencast_shows(&self, output: &Output) -> bool {
         self.casting.casts.iter().any(|cast| match &cast.target {
             CastTarget::Nothing => false,
             CastTarget::Output { name, .. } => *name == output.name(),
@@ -122,5 +127,11 @@ impl Niri {
                 m.id().get() == *id && mon.is_some_and(|mon| mon.output() == output)
             }),
         })
+    }
+
+    /// Without screencasting support nothing is ever cast.
+    #[cfg(not(feature = "xdp-gnome-screencast"))]
+    fn screencast_shows(&self, _output: &Output) -> bool {
+        false
     }
 }

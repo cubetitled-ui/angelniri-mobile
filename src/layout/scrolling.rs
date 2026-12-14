@@ -4694,6 +4694,10 @@ impl<W: LayoutElement> Column<W> {
         let extra_size = self.extra_size();
 
         let width = self.resolve_column_width(width);
+        // angelOS Mobile: a client minimum wider than the whole working area (Firefox
+        // asks ~500px) must not push the column off a phone-width screen — clamp the
+        // minimum to the working area. Minimums narrower than the screen are untouched.
+        let min_width = f64::min(min_width, working_size.w);
         let width = f64::max(f64::min(width, max_width), min_width);
         let max_tile_height = working_size.h - self.options.layout.gaps * 2. - extra_size.h;
 

@@ -354,3 +354,61 @@ impl EventStreamStatePart for TouchpadState {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_mobile_nav_event_does_not_panic_in_state_apply() {
+        let mut state = EventStreamState::default();
+        for action in ["home", "back", "overview", "shade"] {
+            let evt = Event::MobileNav {
+                action: action.to_string(),
+            };
+            let returned = state.apply(evt);
+            assert!(matches!(
+                returned,
+                Some(Event::MobileNav { action: ref a }) if a == action
+            ));
+        }
+    }
+
+    #[test]
+    fn mobile_ipc_actions_and_events_json_roundtrip() {
+        let actions = vec![
+            crate::Action::MobileHome {},
+            crate::Action::MobileBack {},
+            crate::Action::MobileBackWindow {},
+            crate::Action::MobileOverview {},
+            crate::Action::SendKey {
+                keysym: "Cyrillic_a".to_string(),
+                pressed: Some(true),
+            },
+            crate::Action::TypeText {
+                text: "Hello Привет!".to_string(),
+            },
+            crate::Action::InjectTouch {
+                action: "down".to_string(),
+                slot: 1,
+                x: 240.0,
+                y: 850.0,
+            },
+        ];
+
+        for action in actions {
+            let expected = serde_json::to_value(&action).unwrap();
+            let json = serde_json::to_string(&action).unwrap();
+            let decoded: crate::Action = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), expected);
+        }
+
+        let evt = Event::MobileNav {
+            action: "shade".to_string(),
+        };
+        let expected = serde_json::to_value(&evt).unwrap();
+        let json = serde_json::to_string(&evt).unwrap();
+        let decoded: Event = serde_json::from_str(&json).unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), expected);
+    }
+}

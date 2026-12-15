@@ -35,6 +35,7 @@ pub struct TouchOverviewGrab {
     // Accumulated and applied in frame().
     new_location: Point<f64, Logical>,
     event_timestamp: Option<Duration>,
+    cancelled: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -69,6 +70,7 @@ impl TouchOverviewGrab {
             gesture: GestureState::Recognizing,
             new_location: location,
             event_timestamp: None,
+            cancelled: false,
         }
     }
 
@@ -179,6 +181,10 @@ impl TouchOverviewGrab {
         let layout = &mut state.niri.layout;
         match self.gesture {
             GestureState::Recognizing => {
+                if self.cancelled {
+                    return;
+                }
+
                 // Tap to activate.
                 layout.focus_output(&self.output);
 
@@ -295,6 +301,7 @@ impl TouchGrab<State> for TouchOverviewGrab {
     }
 
     fn cancel(&mut self, data: &mut State, handle: &mut TouchInnerHandle<'_, State>) {
+        self.cancelled = true;
         handle.cancel(data);
         handle.unset_grab(self, data);
     }

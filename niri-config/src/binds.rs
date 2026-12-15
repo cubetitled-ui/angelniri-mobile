@@ -658,6 +658,24 @@ pub enum Action {
     ToggleOverview,
     OpenOverview,
     CloseOverview,
+    MobileHome,
+    MobileBack,
+    MobileBackWindow,
+    MobileOverview,
+    #[knuffel(skip)]
+    SendKey {
+        keysym: String,
+        pressed: Option<bool>,
+    },
+    #[knuffel(skip)]
+    TypeText(String),
+    #[knuffel(skip)]
+    InjectTouch {
+        action: String,
+        slot: u32,
+        x: f64,
+        y: f64,
+    },
     #[knuffel(skip)]
     ToggleWindowUrgent(u64),
     #[knuffel(skip)]
@@ -1203,6 +1221,23 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::ToggleOverview {} => Self::ToggleOverview,
             niri_ipc::Action::OpenOverview {} => Self::OpenOverview,
             niri_ipc::Action::CloseOverview {} => Self::CloseOverview,
+            niri_ipc::Action::MobileHome {} => Self::MobileHome,
+            niri_ipc::Action::MobileBack {} => Self::MobileBack,
+            niri_ipc::Action::MobileBackWindow {} => Self::MobileBackWindow,
+            niri_ipc::Action::MobileOverview {} => Self::MobileOverview,
+            niri_ipc::Action::SendKey { keysym, pressed } => Self::SendKey { keysym, pressed },
+            niri_ipc::Action::TypeText { text } => Self::TypeText(text),
+            niri_ipc::Action::InjectTouch {
+                action,
+                slot,
+                x,
+                y,
+            } => Self::InjectTouch {
+                action,
+                slot,
+                x,
+                y,
+            },
             niri_ipc::Action::ToggleWindowUrgent { id } => Self::ToggleWindowUrgent(id),
             niri_ipc::Action::SetWindowUrgent { id } => Self::SetWindowUrgent(id),
             niri_ipc::Action::UnsetWindowUrgent { id } => Self::UnsetWindowUrgent(id),

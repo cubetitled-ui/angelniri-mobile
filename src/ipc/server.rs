@@ -539,6 +539,17 @@ fn validate_action(action: &Action) -> Result<(), String> {
         }
     }
 
+    if let Action::InjectTouch { action, .. } = action {
+        match action.as_str() {
+            "down" | "motion" | "up" | "cancel" | "frame" => (),
+            other => {
+                return Err(format!(
+                    "invalid touch action {other:?}; expected down, motion, up, cancel, or frame"
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 

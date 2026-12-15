@@ -17,12 +17,14 @@ use smithay::backend::input::{
     InputEvent, InputTime, KeyState, KeyboardKeyEvent, Keycode, MouseButton, PointerAxisEvent,
     PointerButtonEvent, PointerMotionEvent, ProximityState, Switch, SwitchState, SwitchToggleEvent,
     TabletToolButtonEvent, TabletToolEvent, TabletToolProximityEvent, TabletToolTipEvent,
-    TabletToolTipState, TouchEvent,
+    TabletToolTipState, TouchEvent, TouchSlot,
 };
 use smithay::backend::libinput::LibinputInputBackend;
 use smithay::desktop::layer_map_for_output;
 use smithay::input::dnd::DnDGrab;
-use smithay::input::keyboard::{keysyms, KeyboardSource, Keysym, Layout, ModifiersState};
+use smithay::input::keyboard::{
+    keysyms, xkb, FilterResult, KeyboardHandle, KeyboardSource, Keysym, Layout, ModifiersState,
+};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, Focus, GestureHoldBeginEvent,
     GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
@@ -38,7 +40,7 @@ use smithay::input::{tablet, SeatHandler};
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, Rectangle, Transform, SERIAL_COUNTER};
+use smithay::utils::{Logical, Point, Rectangle, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor;
 use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
 use smithay::wayland::shell::wlr_layer::{self, Layer};
@@ -74,7 +76,12 @@ pub mod scroll_swipe_gesture;
 pub mod scroll_tracker;
 pub mod spatial_movement_grab;
 pub mod swipe_tracker;
+pub mod touch_gestures;
 pub mod touch_overview_grab;
+
+use touch_gestures::{
+    MobileNavKind, TouchGestureAction, TouchGestureTracker, SWIPE_3F_MIN_COMMIT_DELTA,
+};
 
 use backend_ext::{NiriInputBackend as InputBackend, NiriInputDevice as _};
 
@@ -925,7 +932,11 @@ impl State {
 
         if !matches!(
             &action,
-            Action::SetLiveCrop(..) | Action::ToggleLiveCropPointer
+            Action::SetLiveCrop(..)
+                | Action::ToggleLiveCropPointer
+                | Action::InjectTouch { .. }
+                | Action::SendKey { .. }
+                | Action::TypeText(..)
         ) {
             if let Some(touch) = self.niri.seat.get_touch() {
                 touch.cancel(self);
@@ -3042,6 +3053,18 @@ impl State {
                     self.niri.queue_redraw_all();
                 }
             }
+            Action::MobileHome => self.mobile_home(),
+            Action::MobileBack => self.mobile_back(time),
+            Action::MobileBackWindow => self.mobile_back_window(time),
+            Action::MobileOverview => self.mobile_overview(),
+            Action::SendKey { keysym, pressed } => self.send_key_action(&keysym, pressed, time),
+            Action::TypeText(text) => self.type_text_action(&text, time),
+            Action::InjectTouch {
+                action,
+                slot,
+                x,
+                y,
+            } => self.inject_touch_action(&action, slot, x, y, time),
             Action::ToggleWindowUrgent(id) => {
                 let window = self
                     .niri
@@ -5239,18 +5262,92 @@ impl State {
     }
 
     fn on_touch_down<I: InputBackend>(&mut self, evt: I::TouchDownEvent) {
-        let Some(handle) = self.niri.seat.get_touch() else {
-            return;
-        };
         let Some(pos) = self.compute_touch_location(&evt) else {
             return;
         };
         let slot = evt.slot();
+        self.handle_touch_down(slot, pos, evt.time(), true);
+    }
+
+    fn on_touch_up<I: InputBackend>(&mut self, evt: I::TouchUpEvent) {
+        self.handle_touch_up(evt.slot(), evt.time());
+    }
+
+    fn on_touch_motion<I: InputBackend>(&mut self, evt: I::TouchMotionEvent) {
+        let Some(pos) = self.compute_touch_location(&evt) else {
+            return;
+        };
+        self.handle_touch_motion(evt.slot(), pos, evt.time());
+    }
+
+    fn on_touch_frame<I: InputBackend>(&mut self, _evt: I::TouchFrameEvent) {
+        self.handle_touch_frame();
+    }
+
+    fn on_touch_cancel<I: InputBackend>(&mut self, _evt: I::TouchCancelEvent) {
+        self.handle_touch_cancel();
+    }
+
+    fn touch_output_local_and_size(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(Point<f64, Logical>, Size<f64, Logical>)> {
+        if let Some((output, local)) = self.niri.output_under(pos) {
+            let size = self.niri.global_space.output_geometry(&output)?.size.to_f64();
+            return Some((local, size));
+        }
+        let output = self.niri.output_for_touch()?;
+        let geom = self.niri.global_space.output_geometry(output)?;
+        Some((pos - geom.loc.to_f64(), geom.size.to_f64()))
+    }
+
+    fn cancel_client_touch(&mut self) {
+        self.niri.touch_gestures.client_frame_pending = false;
+        if let Some(handle) = self.niri.seat.get_touch() {
+            handle.cancel(self);
+        }
+    }
+
+    fn handle_touch_down(
+        &mut self,
+        slot: TouchSlot,
+        pos: Point<f64, Logical>,
+        time: InputTime,
+        hide_pointer: bool,
+    ) {
+        let Some(handle) = self.niri.seat.get_touch() else {
+            return;
+        };
 
         self.niri.cancel_interrupted_release_binds();
 
-        let serial = SERIAL_COUNTER.next_serial();
+        let (local_pos, output_size) = self
+            .touch_output_local_and_size(pos)
+            .unwrap_or((pos, Size::from((0.0, 0.0))));
+        let configured_edge = self.niri.config.borrow().input.touch.mobile_edge_gestures;
+        let allow_edge = TouchGestureTracker::edge_gestures_enabled(configured_edge, output_size);
+        let ui_blocked =
+            self.niri.screenshot_ui.is_open() || self.niri.window_mru_ui.output().is_some();
 
+        let gesture_action = self.niri.touch_gestures.on_down(
+            slot,
+            pos,
+            local_pos,
+            output_size,
+            Duration::from_micros(time.micros()),
+            allow_edge,
+            ui_blocked,
+        );
+        self.apply_touch_gesture_action(gesture_action, time);
+
+        if self.niri.touch_gestures.claimed {
+            if hide_pointer {
+                self.niri.pointer_visibility = PointerVisibility::Disabled;
+            }
+            return;
+        }
+
+        let serial = SERIAL_COUNTER.next_serial();
         let under = self.niri.contents_under(pos);
         if under.window.is_none() {
             self.niri.last_press_off_windows = Some(get_monotonic_time());
@@ -5318,7 +5415,7 @@ impl State {
                     location: pos,
                 };
                 let start_data = AnyStartData::Touch(start_data);
-                let start_timestamp = Duration::from_micros(evt.time().micros());
+                let start_timestamp = Duration::from_micros(time.micros());
                 let grab = TouchOverviewGrab::new(
                     start_data,
                     start_timestamp,
@@ -5364,18 +5461,21 @@ impl State {
                 slot,
                 location: pos,
                 serial,
-                time: evt.time(),
+                time,
             },
         );
+        self.niri.touch_gestures.client_frame_pending = true;
 
         // We're using touch, hide the pointer.
-        self.niri.pointer_visibility = PointerVisibility::Disabled;
+        if hide_pointer {
+            self.niri.pointer_visibility = PointerVisibility::Disabled;
+        }
     }
-    fn on_touch_up<I: InputBackend>(&mut self, evt: I::TouchUpEvent) {
+
+    fn handle_touch_up(&mut self, slot: TouchSlot, time: InputTime) {
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
         };
-        let slot = evt.slot();
 
         if let Some(capture) = self.niri.screenshot_ui.pointer_up(Some(slot)) {
             if capture {
@@ -5385,24 +5485,33 @@ impl State {
             }
         }
 
+        let was_claimed = self.niri.touch_gestures.claimed;
+        let gesture_action = self
+            .niri
+            .touch_gestures
+            .on_up(slot, Duration::from_micros(time.micros()));
+        self.apply_touch_gesture_action(gesture_action, time);
+
+        if was_claimed {
+            return;
+        }
+
         let serial = SERIAL_COUNTER.next_serial();
         handle.up(
             self,
             &UpEvent {
                 slot,
                 serial,
-                time: evt.time(),
+                time,
             },
-        )
+        );
+        self.niri.touch_gestures.client_frame_pending = true;
     }
-    fn on_touch_motion<I: InputBackend>(&mut self, evt: I::TouchMotionEvent) {
+
+    fn handle_touch_motion(&mut self, slot: TouchSlot, pos: Point<f64, Logical>, time: InputTime) {
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
         };
-        let Some(pos) = self.compute_touch_location(&evt) else {
-            return;
-        };
-        let slot = evt.slot();
 
         if let Some(output) = self.niri.screenshot_ui.selection_output().cloned() {
             let geom = self.niri.global_space.output_geometry(&output).unwrap();
@@ -5414,6 +5523,17 @@ impl State {
             self.niri.queue_redraw(&output);
         }
 
+        let gesture_action = self.niri.touch_gestures.on_motion(
+            slot,
+            pos,
+            Duration::from_micros(time.micros()),
+        );
+        self.apply_touch_gesture_action(gesture_action, time);
+
+        if self.niri.touch_gestures.claimed {
+            return;
+        }
+
         let under = self.niri.contents_under(pos);
         handle.motion(
             self,
@@ -5421,9 +5541,10 @@ impl State {
             &TouchMotionEvent {
                 slot,
                 location: pos,
-                time: evt.time(),
+                time,
             },
         );
+        self.niri.touch_gestures.client_frame_pending = true;
 
         // Inform the layout of an ongoing DnD operation.
         let is_dnd_grab = handle
@@ -5436,17 +5557,401 @@ impl State {
             }
         }
     }
-    fn on_touch_frame<I: InputBackend>(&mut self, _evt: I::TouchFrameEvent) {
+
+    fn handle_touch_frame(&mut self) {
+        if !self.niri.touch_gestures.client_frame_pending {
+            return;
+        }
+        self.niri.touch_gestures.client_frame_pending = false;
+
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
         };
         handle.frame(self);
     }
-    fn on_touch_cancel<I: InputBackend>(&mut self, _evt: I::TouchCancelEvent) {
-        let Some(handle) = self.niri.seat.get_touch() else {
+
+    fn handle_touch_cancel(&mut self) {
+        let gesture_action = self.niri.touch_gestures.on_cancel();
+        self.apply_touch_gesture_action(gesture_action, InputTime::now());
+        self.cancel_client_touch();
+    }
+
+    fn apply_touch_gesture_action(&mut self, action: TouchGestureAction, time: InputTime) {
+        match action {
+            TouchGestureAction::None => (),
+            TouchGestureAction::ClaimOnly { cancel_client } => {
+                if cancel_client {
+                    self.cancel_client_touch();
+                }
+            }
+            TouchGestureAction::EdgeMobileNav {
+                action,
+                cancel_client,
+            } => {
+                if cancel_client {
+                    self.cancel_client_touch();
+                }
+                match action {
+                    MobileNavKind::Home => self.mobile_home(),
+                    MobileNavKind::Back => self.mobile_back(time),
+                    MobileNavKind::Overview => self.mobile_overview(),
+                    MobileNavKind::Shade => self.emit_mobile_nav("shade"),
+                }
+            }
+            TouchGestureAction::PinchIn { cancel_client } => {
+                if cancel_client {
+                    self.cancel_client_touch();
+                }
+                if self.niri.layout.open_overview() {
+                    self.niri.queue_redraw_all();
+                }
+            }
+            TouchGestureAction::PinchOut { cancel_client } => {
+                if cancel_client {
+                    self.cancel_client_touch();
+                }
+                if self.niri.layout.close_overview() {
+                    self.niri.queue_redraw_all();
+                }
+            }
+            TouchGestureAction::BeginSwipe3FHorizontal {
+                centroid,
+                delta_x,
+                cancel_client,
+            } => {
+                if cancel_client {
+                    self.cancel_client_touch();
+                }
+                let output = self
+                    .niri
+                    .output_under(centroid)
+                    .map(|(o, _)| o.clone())
+                    .or_else(|| self.niri.output_for_touch().cloned());
+                if let Some(output) = output {
+                    if let Some(mon) = self.niri.layout.monitor_for_output(&output) {
+                        let ws_idx = self
+                            .niri
+                            .layout
+                            .find_workspace_by_id(mon.active_workspace_ref().id())
+                            .unwrap()
+                            .0;
+                        self.niri
+                            .layout
+                            .view_offset_gesture_begin(&output, Some(ws_idx), false);
+                        let timestamp = self.niri.clock.now_unadjusted();
+                        let _ = self.niri.layout.view_offset_gesture_update(
+                            -delta_x,
+                            timestamp,
+                            false,
+                        );
+                        self.niri.queue_redraw(&output);
+                    }
+                }
+            }
+            TouchGestureAction::UpdateSwipe3FHorizontal { delta_x, .. } => {
+                let timestamp = self.niri.clock.now_unadjusted();
+                if let Some(Some(output)) =
+                    self.niri
+                        .layout
+                        .view_offset_gesture_update(-delta_x, timestamp, false)
+                {
+                    self.niri.queue_redraw(&output);
+                }
+            }
+            TouchGestureAction::EndSwipe3FHorizontal { total_dx } => {
+                let col_before = self
+                    .niri
+                    .layout
+                    .active_workspace()
+                    .and_then(|ws| ws.active_window().map(|m| m.id()));
+                if let Some(output) = self.niri.layout.view_offset_gesture_end(Some(false)) {
+                    self.niri.queue_redraw(&output);
+                }
+                let col_after = self
+                    .niri
+                    .layout
+                    .active_workspace()
+                    .and_then(|ws| ws.active_window().map(|m| m.id()));
+                if col_before == col_after && total_dx.abs() >= SWIPE_3F_MIN_COMMIT_DELTA {
+                    if total_dx < 0.0 {
+                        self.niri.layout.focus_right();
+                    } else {
+                        self.niri.layout.focus_left();
+                    }
+                    self.niri.layer_shell_on_demand_focus = None;
+                    self.niri.queue_redraw_all();
+                }
+            }
+            TouchGestureAction::BeginSwipe3FVertical {
+                centroid,
+                delta_y,
+                cancel_client,
+            } => {
+                if cancel_client {
+                    self.cancel_client_touch();
+                }
+                let output = self
+                    .niri
+                    .output_under(centroid)
+                    .map(|(o, _)| o.clone())
+                    .or_else(|| self.niri.output_for_touch().cloned());
+                if let Some(output) = output {
+                    self.niri
+                        .layout
+                        .workspace_switch_gesture_begin(&output, false);
+                    let timestamp = self.niri.clock.now_unadjusted();
+                    let _ = self.niri.layout.workspace_switch_gesture_update(
+                        -delta_y,
+                        timestamp,
+                        false,
+                    );
+                    self.niri.queue_redraw(&output);
+                }
+            }
+            TouchGestureAction::UpdateSwipe3FVertical { delta_y, .. } => {
+                let timestamp = self.niri.clock.now_unadjusted();
+                if let Some(Some(output)) =
+                    self.niri
+                        .layout
+                        .workspace_switch_gesture_update(-delta_y, timestamp, false)
+                {
+                    self.niri.queue_redraw(&output);
+                }
+            }
+            TouchGestureAction::EndSwipe3FVertical { total_dy } => {
+                let ws_before = self
+                    .niri
+                    .layout
+                    .active_workspace()
+                    .map(|ws| ws.id());
+                if let Some(output) = self.niri.layout.workspace_switch_gesture_end(Some(false)) {
+                    self.niri.queue_redraw(&output);
+                }
+                let ws_after = self
+                    .niri
+                    .layout
+                    .active_workspace()
+                    .map(|ws| ws.id());
+                if ws_before == ws_after && total_dy.abs() >= SWIPE_3F_MIN_COMMIT_DELTA {
+                    if total_dy < 0.0 {
+                        self.niri.layout.switch_workspace_down();
+                    } else {
+                        self.niri.layout.switch_workspace_up();
+                    }
+                    self.niri.layer_shell_on_demand_focus = None;
+                    self.niri.queue_redraw_all();
+                }
+            }
+        }
+    }
+
+    fn emit_mobile_nav(&self, action: &str) {
+        if let Some(server) = &self.niri.ipc_server {
+            server.send_transient_event(niri_ipc::Event::MobileNav {
+                action: action.to_owned(),
+            });
+        }
+    }
+
+    fn mobile_home(&mut self) {
+        self.niri.layout.close_overview();
+        self.emit_mobile_nav("home");
+
+        if let Some(window) = self.niri.layout.focus().map(|m| m.window.clone()) {
+            self.minimize_window(&window);
+        }
+
+        // If other windows remain on the active workspace, switch to the trailing empty workspace
+        // so wallpapers and desktop widgets appear cleanly.
+        if self.niri.layout.focus().is_some() {
+            self.niri.layout.switch_workspace(usize::MAX);
+        }
+
+        self.niri.layer_shell_on_demand_focus = None;
+        self.niri.queue_redraw_all();
+    }
+
+    fn mobile_back(&mut self, time: InputTime) {
+        let has_listeners = self
+            .niri
+            .ipc_server
+            .as_ref()
+            .is_some_and(|server| server.has_event_streams());
+        if has_listeners {
+            self.emit_mobile_nav("back");
+        } else {
+            self.mobile_back_window(time);
+        }
+    }
+
+    fn mobile_back_window(&mut self, time: InputTime) {
+        if self.niri.exit_confirm_dialog.hide() {
+            self.niri.queue_redraw_all();
+            return;
+        }
+        if self.niri.window_mru_ui.is_open() {
+            self.niri.cancel_mru();
+            return;
+        }
+        if self.niri.screenshot_ui.close() {
+            self.niri
+                .cursor_manager
+                .set_cursor_image(CursorImageStatus::default_named());
+            self.niri.queue_redraw_all();
+            return;
+        }
+        if self.niri.layout.close_overview() || self.niri.hotkey_overlay.hide() {
+            self.niri.queue_redraw_all();
+            return;
+        }
+        self.send_keysym_to_focus(Keysym::Escape, None, time);
+    }
+
+    fn mobile_overview(&mut self) {
+        self.niri.layout.toggle_overview();
+        self.niri.queue_redraw_all();
+        self.emit_mobile_nav("overview");
+    }
+
+    fn send_key_action(&mut self, keysym_name: &str, pressed: Option<bool>, time: InputTime) {
+        let Some(keysym) = resolve_keysym(keysym_name) else {
+            warn!("SendKey: unrecognized keysym {keysym_name:?}");
             return;
         };
-        handle.cancel(self);
+        self.send_keysym_to_focus(keysym, pressed, time);
+    }
+
+    fn type_text_action(&mut self, text: &str, time: InputTime) {
+        let Some(keyboard) = self.niri.seat.get_keyboard() else {
+            return;
+        };
+        if !keyboard.is_focused() {
+            return;
+        }
+
+        let syms: Vec<Keysym> = text.chars().filter_map(char_to_keysym).collect();
+        for chunk in syms.chunks(240) {
+            keyboard.inject_text_keysyms(self, chunk, time);
+        }
+    }
+
+    fn send_keysym_to_focus(&mut self, keysym: Keysym, pressed: Option<bool>, time: InputTime) {
+        let Some(keyboard) = self.niri.seat.get_keyboard() else {
+            return;
+        };
+        if !keyboard.is_focused() {
+            return;
+        }
+
+        let level0_kc = self.level0_keycode_in_active_layout(&keyboard, keysym);
+        let mods = keyboard.modifier_state();
+
+        match pressed {
+            Some(is_pressed) => {
+                let keycode = level0_kc.or_else(|| keyboard.keycode_for_keysym(keysym));
+                if let Some(kc) = keycode {
+                    let state = if is_pressed {
+                        KeyState::Pressed
+                    } else {
+                        KeyState::Released
+                    };
+                    self.forward_ipc_keycode(&keyboard, kc, state, time);
+                } else if is_pressed {
+                    keyboard.inject_text_keysyms(self, &[keysym], time);
+                }
+            }
+            None => {
+                // Use the seat keymap directly when the keysym sits on level 0 and either a
+                // shortcut modifier is held or shift/caps_lock won't alter the character.
+                let use_seat_kc = level0_kc.filter(|_| {
+                    mods.ctrl || mods.alt || mods.logo || (!mods.shift && !mods.caps_lock)
+                });
+                if let Some(kc) = use_seat_kc {
+                    self.forward_ipc_keycode(&keyboard, kc, KeyState::Pressed, time);
+                    self.forward_ipc_keycode(&keyboard, kc, KeyState::Released, time);
+                } else {
+                    keyboard.inject_text_keysyms(self, &[keysym], time);
+                }
+            }
+        }
+    }
+
+    fn level0_keycode_in_active_layout(
+        &mut self,
+        keyboard: &KeyboardHandle<State>,
+        keysym: Keysym,
+    ) -> Option<Keycode> {
+        keyboard.with_xkb_state(self, |context| {
+            let xkb = context.xkb().lock().unwrap();
+            let layout = xkb.active_layout();
+            // SAFETY: keymap reference does not outlive the locked Xkb guard.
+            let keymap = unsafe { xkb.keymap() };
+            (keymap.min_keycode().raw()..=keymap.max_keycode().raw())
+                .map(Keycode::new)
+                .find(|&kc| xkb.raw_syms_for_key_in_layout(kc, layout).contains(&keysym))
+        })
+    }
+
+    fn forward_ipc_keycode(
+        &mut self,
+        keyboard: &KeyboardHandle<State>,
+        keycode: Keycode,
+        key_state: KeyState,
+        time: InputTime,
+    ) {
+        static IPC_KBD_SOURCE: std::sync::LazyLock<KeyboardSource> =
+            std::sync::LazyLock::new(KeyboardSource::new_auxiliary);
+
+        let serial = SERIAL_COUNTER.next_serial();
+        if let Some((FilterResult::Forward, mods_changed)) = keyboard.input_intercept(
+            *IPC_KBD_SOURCE,
+            self,
+            keycode,
+            key_state,
+            |_, _, _| FilterResult::<()>::Forward,
+        ) {
+            keyboard.input_forward(self, keycode, key_state, serial, time, mods_changed);
+        }
+    }
+
+    fn inject_touch_action(
+        &mut self,
+        action: &str,
+        slot: u32,
+        x: f64,
+        y: f64,
+        time: InputTime,
+    ) {
+        if self.niri.seat.get_touch().is_none() {
+            self.niri.seat.add_touch();
+        }
+        let touch_slot: TouchSlot = Some(slot).into();
+        let output_loc = self
+            .niri
+            .output_for_touch()
+            .or_else(|| self.niri.layout.active_output())
+            .and_then(|o| self.niri.global_space.output_geometry(o))
+            .map(|g| g.loc.to_f64())
+            .unwrap_or_default();
+        let pos = output_loc + Point::from((x, y));
+
+        match action {
+            "down" => {
+                self.handle_touch_down(touch_slot, pos, time, false);
+                self.handle_touch_frame();
+            }
+            "motion" => {
+                self.handle_touch_motion(touch_slot, pos, time);
+                self.handle_touch_frame();
+            }
+            "up" => {
+                self.handle_touch_up(touch_slot, time);
+                self.handle_touch_frame();
+            }
+            "frame" => self.handle_touch_frame(),
+            "cancel" => self.handle_touch_cancel(),
+            other => warn!("InjectTouch: unknown action {other:?}"),
+        }
     }
 
     fn on_switch_toggle<I: InputBackend>(&mut self, evt: I::SwitchToggleEvent) {
@@ -6551,6 +7056,50 @@ fn make_binds_iter<'a>(
     all_binds
 }
 
+pub fn char_to_keysym(ch: char) -> Option<Keysym> {
+    let sym = match ch {
+        '\n' | '\r' => Keysym::Return,
+        '\t' => Keysym::Tab,
+        '\x08' => Keysym::BackSpace,
+        '\x1b' => Keysym::Escape,
+        ' ' => Keysym::space,
+        _ => xkb::utf32_to_keysym(ch as u32),
+    };
+    (sym != Keysym::NoSymbol).then_some(sym)
+}
+
+pub fn resolve_keysym(name: &str) -> Option<Keysym> {
+    if name.is_empty() {
+        return None;
+    }
+
+    let exact = xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS);
+    if exact != Keysym::NoSymbol {
+        return Some(exact);
+    }
+
+    let mut chars = name.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        return char_to_keysym(ch);
+    }
+
+    let hex = name
+        .strip_prefix("U+")
+        .or_else(|| name.strip_prefix("u+"))
+        .or_else(|| name.strip_prefix("0x"))
+        .or_else(|| name.strip_prefix("0X"))
+        .or_else(|| name.strip_prefix('u'))
+        .or_else(|| name.strip_prefix('U'));
+    if let Some(hex) = hex.filter(|h| !h.is_empty() && h.len() <= 6 && h.chars().all(|c| c.is_ascii_hexdigit())) {
+        if let Some(ch) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
+            return char_to_keysym(ch);
+        }
+    }
+
+    let ci = xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE);
+    (ci != Keysym::NoSymbol).then_some(ci)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7068,5 +7617,30 @@ mod tests {
             &close_bind(BoundAction::Release(Action::CloseWindow)),
             false
         ));
+    }
+
+    #[test]
+    fn resolve_keysym_variants() {
+        assert_eq!(resolve_keysym("a"), Some(Keysym::a));
+        assert_eq!(resolve_keysym("A"), Some(Keysym::A));
+        assert_eq!(resolve_keysym("Return"), Some(Keysym::Return));
+        assert_eq!(resolve_keysym("return"), Some(Keysym::Return));
+        assert_eq!(resolve_keysym("BackSpace"), Some(Keysym::BackSpace));
+        assert_eq!(resolve_keysym("space"), Some(Keysym::space));
+        assert_eq!(resolve_keysym(" "), Some(Keysym::space));
+        assert_eq!(resolve_keysym("Escape"), Some(Keysym::Escape));
+        assert_eq!(resolve_keysym("Tab"), Some(Keysym::Tab));
+        assert_eq!(resolve_keysym("Cyrillic_a"), Some(Keysym::Cyrillic_a));
+        assert_eq!(resolve_keysym("а"), Some(Keysym::Cyrillic_a));
+        assert_eq!(resolve_keysym("u0430"), Some(Keysym::Cyrillic_a));
+        assert_eq!(resolve_keysym("U+0430"), Some(Keysym::Cyrillic_a));
+        assert_eq!(resolve_keysym("!"), Some(Keysym::exclam));
+        assert_eq!(resolve_keysym(""), None);
+        assert_eq!(resolve_keysym("NotARealKeysym"), None);
+
+        assert_eq!(char_to_keysym('\n'), Some(Keysym::Return));
+        assert_eq!(char_to_keysym('\t'), Some(Keysym::Tab));
+        assert_eq!(char_to_keysym(' '), Some(Keysym::space));
+        assert_eq!(char_to_keysym('Я'), Some(Keysym::Cyrillic_YA));
     }
 }

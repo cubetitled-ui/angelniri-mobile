@@ -55,7 +55,7 @@ impl Winit {
             // resolution (480x854) so the output is phone-sized without resizing
             .with_surface_size(LogicalSize::new(480.0, 854.0))
             // .with_resizable(false)
-            .with_title("niri")
+            .with_title("angelOS Mobile · 480×854")
             .with_platform_attributes(Box::new(
                 WindowAttributesWayland::default().with_name("niri", ""),
             ));
@@ -165,7 +165,14 @@ impl Winit {
                         keyboard.release_source(state, KeyboardSource::MAIN);
                     }
                 }
-                WinitEvent::Focus(true) => (),
+                WinitEvent::Focus(true) => {
+                    let show_host = state.niri.config.borrow().debug.nested_show_host_cursor;
+                    state.backend.set_host_cursor_visible(show_host);
+                    if state.niri.touch_gestures.active_touches.is_empty() {
+                        state.niri.pointer_visibility = crate::niri::PointerVisibility::Visible;
+                    }
+                    state.niri.queue_redraw(&state.backend.winit().output);
+                }
                 WinitEvent::Redraw => {
                     state.niri.queue_redraw(&state.backend.winit().output);
 

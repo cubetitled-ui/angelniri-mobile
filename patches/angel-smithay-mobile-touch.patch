@@ -1,0 +1,182 @@
+diff --git a/src/backend/input/mod.rs b/src/backend/input/mod.rs
+index 75723f6..fa0ba2d 100644
+--- a/src/backend/input/mod.rs
++++ b/src/backend/input/mod.rs
+@@ -556,7 +556,7 @@ impl<B: InputBackend> AbsolutePositionEvent<B> for UnusedEvent {
+ /// Touch events are grouped by slots, usually to identify different
+ /// fingers on a multi-touch enabled input device. Events should only
+ /// be interpreted in the context of other events on the same slot.
+-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
++#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+ pub struct TouchSlot {
+     id: Option<u32>,
+ }
+diff --git a/src/backend/winit/input.rs b/src/backend/winit/input.rs
+index 7c0bd35..cc7384b 100644
+--- a/src/backend/winit/input.rs
++++ b/src/backend/winit/input.rs
+@@ -10,7 +10,8 @@ use crate::backend::input::{
+     DeviceCapability, Event, GestureBeginEvent, GestureEndEvent, GestureHoldBeginEvent, GestureHoldEndEvent,
+     GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, InputBackend, InputTime, KeyState,
+     KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent, PointerMotionAbsoluteEvent,
+-    TouchCancelEvent, TouchDownEvent, TouchEvent, TouchMotionEvent, TouchSlot, TouchUpEvent, UnusedEvent,
++    TouchCancelEvent, TouchDownEvent, TouchEvent, TouchFrameEvent, TouchMotionEvent, TouchSlot,
++    TouchUpEvent, UnusedEvent,
+ };
+ 
+ /// Marker used to define the `InputBackend` types for the winit backend.
+@@ -352,6 +353,24 @@ impl TouchEvent<WinitInput> for WinitTouchCancelledEvent {
+     }
+ }
+ 
++/// Winit-Backend internal event wrapping `winit`'s types into a [`TouchFrameEvent`]
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub struct WinitTouchFrameEvent {
++    pub(crate) time: InputTime,
++}
++
++impl Event<WinitInput> for WinitTouchFrameEvent {
++    fn time(&self) -> InputTime {
++        self.time
++    }
++
++    fn device(&self) -> WinitVirtualDevice {
++        WinitVirtualDevice
++    }
++}
++
++impl TouchFrameEvent<WinitInput> for WinitTouchFrameEvent {}
++
+ /// Winit-Backend internal event wrapping `winit`'s types into a [`GesturePinchBeginEvent`]
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+ pub struct WinitGesturePinchBeginEvent {
+@@ -547,7 +566,7 @@ impl InputBackend for WinitInput {
+     type TouchUpEvent = WinitTouchEndedEvent;
+     type TouchMotionEvent = WinitTouchMovedEvent;
+     type TouchCancelEvent = WinitTouchCancelledEvent;
+-    type TouchFrameEvent = UnusedEvent;
++    type TouchFrameEvent = WinitTouchFrameEvent;
+     type TabletToolAxisEvent = UnusedEvent;
+     type TabletToolProximityEvent = UnusedEvent;
+     type TabletToolTipEvent = UnusedEvent;
+diff --git a/src/backend/winit/mod.rs b/src/backend/winit/mod.rs
+index 80e0cb5..6e4f11c 100644
+--- a/src/backend/winit/mod.rs
++++ b/src/backend/winit/mod.rs
+@@ -595,15 +595,21 @@ impl<F: FnMut(WinitEvent)> ApplicationHandler for WinitEventLoopApp<'_, F> {
+                         (self.callback)(WinitEvent::Input(event));
+                     }
+                     PointerSource::Touch { finger_id, force: _ } => {
++                        let time = self.timestamp();
+                         let event = InputEvent::TouchMotion {
+                             event: WinitTouchMovedEvent {
+-                                time: self.timestamp(),
++                                time,
+                                 position: relative_position,
+                                 global_position: position,
+                                 id: finger_id.into_raw() as u64,
+                             },
+                         };
+                         (self.callback)(WinitEvent::Input(event));
++
++                        let frame = InputEvent::TouchFrame {
++                            event: WinitTouchFrameEvent { time },
++                        };
++                        (self.callback)(WinitEvent::Input(frame));
+                     }
+                     // TODO Handle tablet events
+                     PointerSource::TabletTool { .. } => {}
+@@ -641,11 +647,12 @@ impl<F: FnMut(WinitEvent)> ApplicationHandler for WinitEventLoopApp<'_, F> {
+                     ButtonSource::Touch { finger_id, force: _ } => match state {
+                         ElementState::Pressed => {
+                             let size = window.surface_size();
+-                            let x = position.x / size.width as f64;
+-                            let y = position.y / size.width as f64;
++                            let x = position.x / (size.width as f64).max(1.0);
++                            let y = position.y / (size.height as f64).max(1.0);
++                            let time = self.timestamp();
+                             let event = InputEvent::TouchDown {
+                                 event: WinitTouchStartedEvent {
+-                                    time: self.timestamp(),
++                                    time,
+                                     global_position: position,
+                                     position: RelativePosition::new(x, y),
+                                     id: finger_id.into_raw() as u64,
+@@ -653,14 +660,20 @@ impl<F: FnMut(WinitEvent)> ApplicationHandler for WinitEventLoopApp<'_, F> {
+                             };
+ 
+                             (self.callback)(WinitEvent::Input(event));
++
++                            let frame = InputEvent::TouchFrame {
++                                event: WinitTouchFrameEvent { time },
++                            };
++                            (self.callback)(WinitEvent::Input(frame));
+                         }
+                         ElementState::Released => {
+                             let size = window.surface_size();
+-                            let x = position.x / size.width as f64;
+-                            let y = position.y / size.width as f64;
++                            let x = position.x / (size.width as f64).max(1.0);
++                            let y = position.y / (size.height as f64).max(1.0);
++                            let time = self.timestamp();
+                             let event = InputEvent::TouchMotion {
+                                 event: WinitTouchMovedEvent {
+-                                    time: self.timestamp(),
++                                    time,
+                                     position: RelativePosition::new(x, y),
+                                     global_position: position,
+                                     id: finger_id.into_raw() as u64,
+@@ -670,12 +683,17 @@ impl<F: FnMut(WinitEvent)> ApplicationHandler for WinitEventLoopApp<'_, F> {
+ 
+                             let event = InputEvent::TouchUp {
+                                 event: WinitTouchEndedEvent {
+-                                    time: self.timestamp(),
++                                    time,
+                                     id: finger_id.into_raw() as u64,
+                                 },
+                             };
+ 
+                             (self.callback)(WinitEvent::Input(event));
++
++                            let frame = InputEvent::TouchFrame {
++                                event: WinitTouchFrameEvent { time },
++                            };
++                            (self.callback)(WinitEvent::Input(frame));
+                         }
+                     },
+                     // TODO Handle tablet events
+diff --git a/src/input/touch/mod.rs b/src/input/touch/mod.rs
+index 2b9fdf6..c4e0da1 100644
+--- a/src/input/touch/mod.rs
++++ b/src/input/touch/mod.rs
+@@ -692,19 +692,22 @@ impl<D: SeatHandler + 'static> TouchInternal<D> {
+     }
+ 
+     fn cancel(&mut self, data: &mut D, seat: &Seat<D>) {
+-        let Some(marker) = self.pending_frame.take() else {
+-            tracing::warn!("cancel called without prior events");
+-            return;
++        let marker = match self.pending_frame.take() {
++            Some(marker) => marker,
++            None if self.focus.values().any(|s| s.focus.is_some()) => {
++                FrameMarker(frame_marker::next())
++            }
++            None => {
++                tracing::warn!("cancel called without prior events");
++                return;
++            }
+         };
+ 
+         for state in self.focus.values_mut() {
+-            if state.current.map(|c| c == state.pending).unwrap_or(false) {
+-                continue;
+-            }
+-
+-            state.current = Some(marker);
++            state.frame_pending = None;
+ 
+             if let Some((focus, _)) = state.focus.take() {
++                state.current = Some(marker);
+                 if focus.last_frame(seat, data) != Some(marker) {
+                     focus.cancel(seat, data, marker);
+                 }

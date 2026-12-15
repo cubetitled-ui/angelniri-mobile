@@ -1993,6 +1993,60 @@ pub enum Action {
     OpenOverview {},
     /// Close the Overview.
     CloseOverview {},
+    /// Mobile navigation: Home (angelOS).
+    ///
+    /// Closes Overview if open, emits `Event::MobileNav { action: "home" }`, and minimizes the
+    /// focused window / switches to a clean desktop view.
+    MobileHome {},
+    /// Mobile navigation: Back (angelOS).
+    ///
+    /// Emits `Event::MobileNav { action: "back" }` when event stream listeners are connected, or
+    /// falls back to `MobileBackWindow`.
+    MobileBack {},
+    /// Mobile navigation: Back inside the focused window (angelOS).
+    ///
+    /// Closes Overview or compositor dialogs if open, otherwise sends `Escape` to the focused
+    /// surface.
+    MobileBackWindow {},
+    /// Mobile navigation: Overview toggle (angelOS).
+    ///
+    /// Toggles Overview and emits `Event::MobileNav { action: "overview" }`.
+    MobileOverview {},
+    /// Send a key event by XKB keysym name, character, or `"uXXXX"` codepoint (angelOS).
+    SendKey {
+        /// Keysym name (e.g. `"a"`, `"A"`, `"Return"`, `"Cyrillic_a"`), single character, or
+        /// `"uXXXX"`.
+        #[cfg_attr(feature = "clap", arg())]
+        keysym: String,
+        /// Explicit key state (`true` = press, `false` = release). If omitted, taps press+release.
+        #[cfg_attr(feature = "clap", arg(long))]
+        #[serde(default)]
+        pressed: Option<bool>,
+    },
+    /// Type UTF-8 text (ASCII, Cyrillic, Unicode) into the focused surface (angelOS).
+    TypeText {
+        /// Text string to type.
+        #[cfg_attr(feature = "clap", arg())]
+        text: String,
+    },
+    /// Inject a synthetic touch event for multitouch and mobile gesture testing (angelOS).
+    InjectTouch {
+        /// Touch phase: `"down"`, `"motion"`, `"up"`, `"cancel"`, or `"frame"`.
+        #[cfg_attr(feature = "clap", arg())]
+        action: String,
+        /// Touch slot ID (finger index).
+        #[cfg_attr(feature = "clap", arg(default_value_t = 0))]
+        #[serde(default)]
+        slot: u32,
+        /// X position in logical output coordinates.
+        #[cfg_attr(feature = "clap", arg(default_value_t = 0.0, allow_hyphen_values = true))]
+        #[serde(default)]
+        x: f64,
+        /// Y position in logical output coordinates.
+        #[cfg_attr(feature = "clap", arg(default_value_t = 0.0, allow_hyphen_values = true))]
+        #[serde(default)]
+        y: f64,
+    },
     /// Toggle urgent status of a window.
     ToggleWindowUrgent {
         /// Id of the window to toggle urgent.
@@ -3045,6 +3099,11 @@ pub enum Event {
         /// Note that this only indicates the [`Action::ToggleTouchpad`] state. The touchpad can be
         /// disabled in hardware, or via `input { touchpad { off; } }`—this is not reflected here.
         on: bool,
+    },
+    /// Mobile navigation gesture or action triggered (angelOS).
+    MobileNav {
+        /// Navigation action name (`"home"`, `"back"`, `"overview"`, or `"shade"`).
+        action: String,
     },
 }
 

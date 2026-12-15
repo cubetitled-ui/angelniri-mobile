@@ -51,13 +51,15 @@ impl Winit {
         let _span = tracy_client::span!("Winit::new");
 
         let builder = WindowAttributes::default()
-            // angelOS Mobile: the nested dev window starts at a real phone's
-            // resolution (480x854) so the output is phone-sized without resizing
+            // angelOS Mobile: fixed 480x854 phone portrait window so tiling WMs
+            // (including host niri) float it at phone size instead of stretching it.
             .with_surface_size(LogicalSize::new(480.0, 854.0))
-            // .with_resizable(false)
+            .with_min_surface_size(LogicalSize::new(480.0, 854.0))
+            .with_max_surface_size(LogicalSize::new(480.0, 854.0))
+            .with_resizable(false)
             .with_title("angelOS Mobile · 480×854")
             .with_platform_attributes(Box::new(
-                WindowAttributesWayland::default().with_name("niri", ""),
+                WindowAttributesWayland::default().with_name("angelos-mobile-sim", ""),
             ));
         let (backend, winit) = winit::init_from_attributes(builder)?;
 
